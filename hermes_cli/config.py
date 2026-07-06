@@ -1661,7 +1661,22 @@ DEFAULT_CONFIG = {
             "extra_body": {},
         },
     },
-    
+
+    # OpenUI Lang v1 — opt-in structured-UI rendering (see ``agent/openui.py``).
+    # When ``enabled`` is false (the default), Hermes behaves exactly as before:
+    # plain text responses only. When true, the OpenAI-compatible API server may
+    # attach a versioned ``openui`` content part alongside the text body for
+    # clients (Open WebUI, LobeChat, etc.) that understand it; non-OpenUI clients
+    # simply ignore the extra content part and render the text — identical to
+    # today's behavior. No core chat path is modified when this is off.
+    "openui": {
+        "enabled": False,
+        # When emitting financial-report style OpenUI payloads, automatically
+        # append an "informational only — not investment advice" disclaimer to
+        # the rendered text fallback. Set false to suppress.
+        "advisory_text": True,
+    },
+
     "display": {
         "compact": False,
         "personality": "",

@@ -60,6 +60,7 @@ from gateway.platforms.base import (
     is_network_accessible,
     validate_media_delivery_path,
 )
+from agent.openui import OPENUI_LANG_VERSION, route_response as _openui_route_response
 from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
@@ -584,6 +585,93 @@ _MEDIA_MIME = {
     ".bmp": "image/bmp",
 }
 _MEDIA_DATA_URL_MAX_BYTES = 5 * 1024 * 1024  # skip images larger than 5MB
+
+
+def _maybe_build_openui_envelope(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return a validated OpenUI envelope for this request, or None.
+
+    This is the single opt-in entry point for OpenUI Lang emission in the
+    API server. Routing rules (see ``agent.openui.route_response``):
+
+    - config gate must be enabled (``openui.enabled: true``) — otherwise
+      return None immediately, keeping chat behavior byte-identical to
+      pre-OpenUI Hermes.
+    - The OpenAI-compatible request body's ``metadata.openui.financial_report``
+      slot is the only source of structured payload currently plumbed. If
+      it's absent or empty, return None. v1 explicitly does not auto-detect
+      financial content from free-form text — that would risk breaking
+      prompt-cache stability on inferring agent intent; instead the *caller*
+      opts in by passing structured data.
+
+    On any error (validation, malformed payload, config read failure) this
+    silently returns None, so the response falls back to plain text exactly
+    as before. The OpenUI adapter module never raises through this seam.
+    """
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        cfg = load_config()
+        if not cfg_get(cfg, "openui", "enabled", default=False):
+            return None
+        metadata = body.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            return None
+        openui_meta = metadata.get("openui") or {}
+        if not isinstance(openui_meta, dict):
+            return None
+        # v1: only financial_report structured payloads are routed.
+        payload = openui_meta.get("financial_report")
+        if not isinstance(payload, dict) or not payload:
+            return None
+        # Route through the backend adapter. ``final_response`` text here
+        # is only used as the *fallback* when OpenUI build fails, so we pass
+        # it through unchanged (it's already known-valid chat text).
+        _text, envelope = _openui_route_response(
+            "",
+            config=cfg,
+            structured=payload,
+            structured_kind="financial_report",
+        )
+        return envelope
+    except Exception as exc:  # noqa: BLE001 — opt-in, never break chat
+        logger.debug("OpenUI envelope build skipped: %s", exc)
+        return None
+
+
+def _maybe_attach_openui_content_part(
+    message: Dict[str, Any],
+    envelope: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """If ``envelope`` is a validated OpenUI envelope, attach it as a new
+    OpenAI content-part array alongside the original text ``content``.
+
+    OpenAI Chat Completions permit ``content`` to be either a string or an
+    array of typed parts ``[{"type": "text", "text": ...}, ...]``. Unknown
+    part types are ignored by compliant clients (Open WebUI, LobeChat,
+    LibreChat — verified empirically by the standard OpenAI SDK behavior),
+    so adding a custom ``openui`` type is safe and non-breaking: existing
+    clients render the ``text`` part and drop the ``openui`` part.
+
+    Returns the (possibly modified) message dict. If the envelope is None
+    or invalid, returns the message unchanged.
+    """
+    if envelope is None:
+        return message
+    openui = envelope.get("openui") if isinstance(envelope, dict) else None
+    if not isinstance(openui, dict) or not openui.get("validated"):
+        return message
+    if openui.get("version") != OPENUI_LANG_VERSION:
+        return message
+    text_body = message.get("content", "")
+    if not isinstance(text_body, str):
+        # Don't re-shape non-string content (already-multimodal etc.) —
+        # signal-safe default is to leave as-is.
+        return message
+    message = dict(message)  # shallow copy, no mutation of caller's dict
+    message["content"] = [
+        {"type": "text", "text": text_body},
+        {"type": "openui", "version": openui["version"], "lang": openui["lang"]},
+    ]
+    return message
 
 
 def _resolve_media_to_data_urls(text: str) -> str:
@@ -2366,6 +2454,17 @@ class APIServerAdapter(BasePlatformAdapter):
         # Soft-partial path: we have *some* text but the run did not complete
         # (e.g. truncation with partial buffered output). Still 200 but signal
         # truncation via finish_reason="length" + Hermes-specific extras.
+        # OpenUI Lang v1: opt-in structured-UI content part.  When (a) config
+        # ``openui.enabled`` is true AND (b) the caller passed structured
+        # financial-report data in ``metadata.openui.financial_report``, the
+        # backend adapter emits a validated OpenUI Lang envelope and attaches
+        # it as an extra ``{"type": "openui", ...}`` content-part next to the
+        # text body. Non-OpenUI clients simply ignore the extra part and
+        # render the text exactly as before. When disabled (default), this
+        # block is a complete no-op and the response is byte-identical to
+        # pre-OpenUI Hermes.
+        openui_envelope = _maybe_build_openui_envelope(body)
+
         response_data = {
             "id": completion_id,
             "object": "chat.completion",
@@ -2374,10 +2473,10 @@ class APIServerAdapter(BasePlatformAdapter):
             "choices": [
                 {
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": final_response,
-                    },
+                    "message": _maybe_attach_openui_content_part(
+                        {"role": "assistant", "content": final_response},
+                        openui_envelope,
+                    ),
                     "finish_reason": finish_reason,
                 }
             ],
